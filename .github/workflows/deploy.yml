@@ -38,7 +38,7 @@ jobs:
         uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed  # v2
         with:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
-          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          service_account: deploy-recs@story-6f89f.iam.gserviceaccount.com
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f  # v2
@@ -56,40 +56,6 @@ jobs:
             fi
           done
 
-      - name: Ensure Artifact Registry repository exists
-        run: |
-          gcloud artifacts repositories describe "$REPOSITORY" \
-            --location="$REGION" --project="$PROJECT_ID" >/dev/null 2>&1 ||
-          gcloud artifacts repositories create "$REPOSITORY" \
-            --repository-format=docker --location="$REGION" \
-            --project="$PROJECT_ID" \
-            --description="TheTaleTribe recommendation service images"
-
-      # Each deploy pushes an immutable :sha image. Keep the newest
-      # KEEP_IMAGE_COUNT for rollback and delete the rest, so storage does not
-      # grow forever. Same policy as novelsync-agents; --no-dry-run makes the
-      # deletions real.
-      - name: Apply Artifact Registry cleanup policy
-        run: |
-          cat > "$RUNNER_TEMP/cleanup-policy.json" <<EOF
-          [
-            {
-              "name": "keep-recent",
-              "action": {"type": "Keep"},
-              "mostRecentVersions": {"keepCount": $KEEP_IMAGE_COUNT}
-            },
-            {
-              "name": "delete-stale",
-              "action": {"type": "Delete"},
-              "condition": {"tagState": "ANY"}
-            }
-          ]
-          EOF
-          gcloud artifacts repositories set-cleanup-policies "$REPOSITORY" \
-            --location="$REGION" --project="$PROJECT_ID" \
-            --policy="$RUNNER_TEMP/cleanup-policy.json" \
-            --no-dry-run
-
       - name: Configure Docker
         run: gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
 
@@ -103,44 +69,30 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd  # v3
-        with:
-          terraform_version: 1.14.4
-          terraform_wrapper: false
-
-      - name: Terraform apply
-        working-directory: recommendation_engine/terraform
+      - name: Release application image
+        id: release
         run: |
-          terraform init
-          terraform plan -input=false \
-            -var="image=$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY/app:${INPUT_GITHUB_SHA}" \
-            -var="scheduler_paused=$SCHEDULER_PAUSED" \
-            -out=tfplan
-          terraform apply -auto-approve tfplan
-
-        env:
-          INPUT_GITHUB_SHA: ${{ github.sha }}
-      - name: Read deployment outputs
-        id: terraform
-        working-directory: recommendation_engine/terraform
-        run: |
-          echo "service_url=$(terraform output -raw service_url)" >> "$GITHUB_OUTPUT"
-          echo "scheduler_paused=$(terraform output -raw scheduler_paused)" >> "$GITHUB_OUTPUT"
-
+          set -euo pipefail
+          image="$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY/app:$GITHUB_SHA"
+          for job in novelsync-recs-ingest novelsync-recs-refresh; do
+            gcloud run jobs update "$job" --region="$REGION" --image="$image"
+          done
+          echo "service_url=https://novelsync-recs-793308156964.$REGION.run.app" >> "$GITHUB_OUTPUT"
+          echo "scheduler_paused=$SCHEDULER_PAUSED" >> "$GITHUB_OUTPUT"
+          gcloud run services update novelsync-recs --region="$REGION" --image="$image"
       - name: Authenticate smoke test
         id: smoke_auth
         uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed  # v2
         with:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
-          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          service_account: deploy-recs@story-6f89f.iam.gserviceaccount.com
           token_format: id_token
-          id_token_audience: ${{ steps.terraform.outputs.service_url }}
+          id_token_audience: ${{ steps.release.outputs.service_url }}
 
       - name: Verify service health body
         env:
           ID_TOKEN: ${{ steps.smoke_auth.outputs.id_token }}
-          SERVICE_URL: ${{ steps.terraform.outputs.service_url }}
+          SERVICE_URL: ${{ steps.release.outputs.service_url }}
         run: |
           for attempt in $(seq 1 10); do
             status=$(curl -sS --max-time 15 \
@@ -170,11 +122,11 @@ jobs:
           echo "## Recommendations deployed" >> "$GITHUB_STEP_SUMMARY"
           echo "- Service: ${INPUT_STEPS_TERRAFORM_OUTPUTS_SERVICE_URL}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Image: ${INPUT_GITHUB_SHA}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Scheduler paused: ${INPUT_STEPS_TERRAFORM_OUTPUTS_SCHEDULER_PAUSED}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Configured scheduler pause (applied via infrastructure): ${INPUT_STEPS_TERRAFORM_OUTPUTS_SCHEDULER_PAUSED}" >> "$GITHUB_STEP_SUMMARY"
         env:
-          INPUT_STEPS_TERRAFORM_OUTPUTS_SERVICE_URL: ${{ steps.terraform.outputs.service_url }}
+          INPUT_STEPS_TERRAFORM_OUTPUTS_SERVICE_URL: ${{ steps.release.outputs.service_url }}
           INPUT_GITHUB_SHA: ${{ github.sha }}
-          INPUT_STEPS_TERRAFORM_OUTPUTS_SCHEDULER_PAUSED: ${{ steps.terraform.outputs.scheduler_paused }}
+          INPUT_STEPS_TERRAFORM_OUTPUTS_SCHEDULER_PAUSED: ${{ steps.release.outputs.scheduler_paused }}
     permissions:
       contents: read
       id-token: write
