@@ -30,7 +30,7 @@ variable "firebase_functions_service_account" {
 variable "deployment_service_account" {
   description = "GitHub deployment identity allowed to perform the authenticated smoke test."
   type        = string
-  default     = "github-actions@story-6f89f.iam.gserviceaccount.com"
+  default     = "deploy-recs@story-6f89f.iam.gserviceaccount.com"
 }
 
 variable "story_data_sync_job_name" {
