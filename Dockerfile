@@ -22,9 +22,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Bind-mounted from the builder rather than copied: a COPY layer would keep
-# every wheel in the image even after a later `rm`.
+# every wheel in the image even after a later `rm`. The base image's installers
+# are removed last: nothing uses them at run time.
 RUN --mount=type=bind,from=builder,source=/wheels,target=/wheels \
     pip install --no-cache-dir /wheels/* \
+ && pip uninstall --yes --root-user-action=ignore setuptools wheel pip \
  && useradd --create-home --uid 10001 appuser
 
 COPY embedding_provider.py rate_limit.py ./
